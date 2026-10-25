@@ -45,6 +45,15 @@ The ISO is accompanied by SHA-256 and JSON inventory/provenance reports. Private
 keys never enter the target filesystem. Source archives are pinned by the
 consumer, with corresponding source retained through its release procedure.
 
+Offline alternative drivers belong to the caller's composed `airootfs` overlay,
+not `packages.x86_64`. For Devario's CachyOS-based NVIDIA 580 stack, the
+`devario-os/scripts/stage-nvidia-payload.py` step supplies five package archives,
+their detached signatures and a validated manifest under
+`usr/share/devario/nvidia-580xx`. The assembler preserves that cache while
+installing the current open driver listed by the profile. The target installer
+selects and installs the alternative after unpacking. Package filenames may
+contain an epoch (for example `1:580.178.04`); overlay copying preserves them.
+
 Run `python3 -m unittest discover -s tests` for unprivileged contract tests.
 Test an actual Shelly CLI against a disposable local repository and target:
 

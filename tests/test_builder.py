@@ -113,6 +113,29 @@ class ContractTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 b.inventory("shelly", "config", ["bash"])
 
+    def test_overlay_preserves_signed_offline_driver_cache(self):
+        overlay = self.root / "profile/airootfs"
+        cache = overlay / "usr/share/devario/nvidia-580xx"
+        cache.mkdir(parents=True)
+        names = ("nvidia-580xx-dkms", "nvidia-580xx-utils", "opencl-nvidia-580xx",
+                 "lib32-nvidia-580xx-utils", "lib32-opencl-nvidia-580xx")
+        manifest = {"driverVersion": "580.178.04", "packages": {}}
+        for name in names:
+            filename = f"{name}-1:580.178.04-4-x86_64.pkg.tar.zst"
+            (cache / filename).write_bytes(b"package fixture")
+            (cache / (filename + ".sig")).write_bytes(b"signature fixture")
+            manifest["packages"][name] = {"filename": filename, "sha256": b.digest(cache / filename),
+                                           "signatureSha256": b.digest(cache / (filename + ".sig"))}
+        (cache / "manifest.json").write_text(json.dumps(manifest))
+        target = self.root / "target"
+        target.mkdir()
+        b.overlay(overlay, target)
+        copied = target / cache.relative_to(overlay)
+        self.assertEqual(json.loads((copied / "manifest.json").read_text()), manifest)
+        for entry in manifest["packages"].values():
+            self.assertEqual(b.digest(copied / entry["filename"]), entry["sha256"])
+            self.assertEqual(b.digest(copied / (entry["filename"] + ".sig")), entry["signatureSha256"])
+
     def test_boot_references(self):
         config = self.root / "boot/syslinux/devario.cfg"
         b.write(config, "INCLUDE missing.cfg\n")
