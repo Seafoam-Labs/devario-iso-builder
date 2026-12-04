@@ -47,6 +47,51 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "separate"):
             self.load()
 
+    def test_overlay_replaces_absolute_service_link(self):
+        source = self.root / "overlay"
+        target = self.root / "image"
+        relative = Path("etc/systemd/system/multi-user.target.wants/devario-gpu-hotplug.service")
+        unit = Path("usr/lib/systemd/system/devario-gpu-hotplug.service")
+        b.write(target / unit, "[Service]\nExecStart=/usr/bin/true\n")
+        (source / relative).parent.mkdir(parents=True)
+        (target / relative).parent.mkdir(parents=True)
+        (source / relative).symlink_to("../../../../" + str(unit))
+        for old_target in ("/" + str(unit), str(self.root / "host-unit")):
+            with self.subTest(old_target=old_target):
+                b.write(self.root / "host-unit", "host sentinel\n")
+                (target / relative).symlink_to(old_target)
+                b.overlay(source, target)
+                self.assertEqual((target / relative).readlink(), (source / relative).readlink())
+                self.assertEqual((target / relative).resolve(), target / unit)
+                self.assertEqual((self.root / "host-unit").read_text(), "host sentinel\n")
+                self.assertEqual((target / unit).read_text(), "[Service]\nExecStart=/usr/bin/true\n")
+                (target / relative).unlink()
+
+    def test_overlay_rejects_escaping_parent_for_symlink(self):
+        source = self.root / "overlay"
+        target = self.root / "image"
+        outside = self.root / "outside"
+        (source / "etc").mkdir(parents=True)
+        target.mkdir()
+        outside.mkdir()
+        (source / "etc/service").symlink_to("/usr/lib/systemd/system/example.service")
+        (target / "etc").symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "escapes"):
+            b.overlay(source, target)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_overlay_rejects_regular_file_through_escaping_link(self):
+        source = self.root / "overlay"
+        target = self.root / "image"
+        outside = self.root / "host-file"
+        b.write(source / "etc/config", "replacement\n")
+        b.write(outside, "host sentinel\n")
+        (target / "etc").mkdir(parents=True)
+        (target / "etc/config").symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "escapes"):
+            b.overlay(source, target)
+        self.assertEqual(outside.read_text(), "host sentinel\n")
+
     def test_duplicate_keys(self):
         path = self.root / "bad.json"
         path.write_text('{"schemaVersion":1,"schemaVersion":1}')
@@ -67,6 +112,39 @@ class ContractTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "kernel"):
                 b.inventory("shelly", "config", ["bash", "kernel"])
 
+    def test_live_locale_preserves_catalog_and_enabled_locales(self):
+        path = self.root / "etc/locale.gen"
+        path.parent.mkdir()
+        path.write_text("# Package locale catalog\n#en_US.UTF-8 UTF-8\n"
+                        "#de_DE.UTF-8 UTF-8\nfr_FR.UTF-8 UTF-8\n")
+        calls = []
+        def invoke(*args, **kwargs):
+            self.assertIn("\nen_US.UTF-8 UTF-8\n", path.read_text())
+            calls.append(args)
+        with patch.object(b, "command", side_effect=invoke):
+            b.configure_live_locale(self.root)
+            first = path.read_text()
+            b.configure_live_locale(self.root)
+        self.assertEqual(path.read_text(), first)
+        self.assertIn("#de_DE.UTF-8 UTF-8\n", first)
+        self.assertIn("\nfr_FR.UTF-8 UTF-8\n", first)
+        self.assertEqual(calls[:2], [
+            ("chroot", self.root, "/usr/bin/locale-gen"),
+            ("chroot", self.root, "/usr/bin/python3", "-I", "/usr/lib/devario/check-target-locales")])
+
+    def test_live_locale_rejects_missing_default_and_generation_failure(self):
+        path = self.root / "etc/locale.gen"
+        path.parent.mkdir()
+        path.write_text("#de_DE.UTF-8 UTF-8\n")
+        with patch.object(b, "command") as command:
+            with self.assertRaisesRegex(ValueError, "missing en_US"):
+                b.configure_live_locale(self.root)
+            command.assert_not_called()
+        path.write_text("#en_US.UTF-8 UTF-8\n")
+        with patch.object(b, "command", side_effect=subprocess.CalledProcessError(1, "locale-gen")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                b.configure_live_locale(self.root)
+
     def test_mount_cleanup_on_failure(self):
         calls = []
         def invoke(*args, **kwargs):
@@ -78,6 +156,25 @@ class ContractTests(unittest.TestCase):
         mounted = [args[-1] for args in calls if args[0] == "mount"]
         unmounted = [args[-1] for args in calls if args[0] == "umount"]
         self.assertEqual(mounted[::-1], unmounted)
+
+    def test_private_dev_has_static_nodes(self):
+        calls = []
+        with patch.object(b, "command", side_effect=lambda *args, **kwargs: calls.append(args)):
+            with b.mounted_root(self.root):
+                pass
+        mounts = [args for args in calls if args[0] == "mount"]
+        self.assertIn(
+            ("mount", "-t", "tmpfs", "-o", "mode=0755,nosuid", "tmpfs", self.root / "dev"),
+            mounts,
+        )
+        self.assertFalse(any("devtmpfs" in args for args in calls))
+        nodes = {args[3] for args in calls if args[0] == "mknod"}
+        self.assertEqual(nodes, {
+            self.root / "dev" / name
+            for name in ("null", "zero", "full", "random", "urandom", "tty", "console")
+        })
+        links = {args[-1]: args[-2] for args in calls if args[0] == "ln"}
+        self.assertEqual(links[self.root / "dev/ptmx"], "pts/ptmx")
 
     def test_isolated_paths(self):
         source = self.root / "source.conf"
@@ -112,29 +209,6 @@ class ContractTests(unittest.TestCase):
         with patch.object(b, "command", return_value=response):
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 b.inventory("shelly", "config", ["bash"])
-
-    def test_overlay_preserves_signed_offline_driver_cache(self):
-        overlay = self.root / "profile/airootfs"
-        cache = overlay / "usr/share/devario/nvidia-580xx"
-        cache.mkdir(parents=True)
-        names = ("nvidia-580xx-dkms", "nvidia-580xx-utils", "opencl-nvidia-580xx",
-                 "lib32-nvidia-580xx-utils", "lib32-opencl-nvidia-580xx")
-        manifest = {"driverVersion": "580.178.04", "packages": {}}
-        for name in names:
-            filename = f"{name}-1:580.178.04-4-x86_64.pkg.tar.zst"
-            (cache / filename).write_bytes(b"package fixture")
-            (cache / (filename + ".sig")).write_bytes(b"signature fixture")
-            manifest["packages"][name] = {"filename": filename, "sha256": b.digest(cache / filename),
-                                           "signatureSha256": b.digest(cache / (filename + ".sig"))}
-        (cache / "manifest.json").write_text(json.dumps(manifest))
-        target = self.root / "target"
-        target.mkdir()
-        b.overlay(overlay, target)
-        copied = target / cache.relative_to(overlay)
-        self.assertEqual(json.loads((copied / "manifest.json").read_text()), manifest)
-        for entry in manifest["packages"].values():
-            self.assertEqual(b.digest(copied / entry["filename"]), entry["sha256"])
-            self.assertEqual(b.digest(copied / (entry["filename"] + ".sig")), entry["signatureSha256"])
 
     def test_boot_references(self):
         config = self.root / "boot/syslinux/devario.cfg"

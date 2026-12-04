@@ -25,6 +25,13 @@ positive Unix timestamp. Metadata fields are `name`, `version`, `label`,
 Host tools: Python 3.11+, util-linux, coreutils, squashfs-tools, dosfstools,
 mtools, xorriso, OpenSSL, and the caller-provided Shelly binary. Target packages
 must supply Syslinux, systemd-boot, Devario kernel metadata and dracut integration.
+They must also supply glibc's complete `/etc/locale.gen` catalog and `locale-gen`.
+After the late overlay, the builder enables `en_US.UTF-8` in that catalog and
+generates locales inside the target. The profile supplies
+`/usr/lib/devario/check-target-locales`, which verifies that glibc can load all
+locales configured in `/etc/locale.conf` before image assembly proceeds.
+Do not replace the catalog with a shortened list: Calamares uses its commented
+entries to enable the user's language during installation.
 Run in a private mount namespace/container. Work directories must be fresh.
 Failed builds preserve their work tree for diagnosis and remove partial ISOs.
 
@@ -44,15 +51,6 @@ separately before invoking the assembler.
 The ISO is accompanied by SHA-256 and JSON inventory/provenance reports. Private
 keys never enter the target filesystem. Source archives are pinned by the
 consumer, with corresponding source retained through its release procedure.
-
-Offline alternative drivers belong to the caller's composed `airootfs` overlay,
-not `packages.x86_64`. For Devario's CachyOS-based NVIDIA 580 stack, the
-`devario-os/scripts/stage-nvidia-payload.py` step supplies five package archives,
-their detached signatures and a validated manifest under
-`usr/share/devario/nvidia-580xx`. The assembler preserves that cache while
-installing the current open driver listed by the profile. The target installer
-selects and installs the alternative after unpacking. Package filenames may
-contain an epoch (for example `1:580.178.04`); overlay copying preserves them.
 
 Run `python3 -m unittest discover -s tests` for unprivileged contract tests.
 Test an actual Shelly CLI against a disposable local repository and target:

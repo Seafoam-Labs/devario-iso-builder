@@ -14,12 +14,12 @@ import signal
 import subprocess
 import sys
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 FIELDS = {"schemaVersion", "architecture", "profile", "work", "output", "epoch",
           "name", "version", "label", "publisher", "application", "shelly",
           "shellyConfig", "keyring", "kernelId", "permissions", "signing"}
 TOOLS = ("mount", "umount", "chroot", "cp", "mksquashfs", "mkfs.fat", "mcopy",
-         "xorriso", "openssl", "find")
+         "xorriso", "openssl", "find", "mknod", "ln")
 
 
 def fail(message):
@@ -150,7 +150,24 @@ def mounted_root(root):
     try:
         mount("proc", "proc", "-t", "proc", "-o", "nosuid,noexec,nodev")
         mount("sys", "sys", "-t", "sysfs", "-o", "nosuid,noexec,nodev,ro")
-        mount("udev", "dev", "-t", "devtmpfs", "-o", "mode=0755,nosuid")
+        # A private tmpfs keeps dev/ stable; a shared devtmpfs changes when the
+        # host adds or removes devices, invalidating Shelly's preflight snapshot.
+        mount("tmpfs", "dev", "-t", "tmpfs", "-o", "mode=0755,nosuid")
+        for name, mode, major, minor in (
+            ("null", 0o666, 1, 3),
+            ("zero", 0o666, 1, 5),
+            ("full", 0o666, 1, 7),
+            ("random", 0o666, 1, 8),
+            ("urandom", 0o666, 1, 9),
+            ("tty", 0o666, 5, 0),
+            ("console", 0o600, 5, 1),
+        ):
+            command("mknod", "-m", f"{mode:o}", in_root(root, "dev/" + name),
+                    "c", str(major), str(minor))
+        for name, target in (("ptmx", "pts/ptmx"), ("fd", "/proc/self/fd"),
+                             ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"),
+                             ("stderr", "/proc/self/fd/2")):
+            command("ln", "-s", target, in_root(root, "dev/" + name))
         mount("devpts", "dev/pts", "-t", "devpts", "-o", "mode=0620,gid=5,nosuid,noexec")
         mount("shm", "dev/shm", "-t", "tmpfs", "-o", "mode=1777,nosuid,nodev")
         mount("run", "run", "-t", "tmpfs", "-o", "mode=0755,nosuid,nodev")
@@ -172,7 +189,12 @@ def overlay(source, root):
         return
     # Do not let a target symlink redirect a copied directory onto the host.
     for item in source.rglob("*"):
-        in_root(root, str(item.relative_to(source)))
+        relative = item.relative_to(source)
+        # cp -a replaces a symlink destination when copying a source symlink.
+        # Check its parent, not the old leaf link (systemd enables services with
+        # absolute targets). Regular files and directories still need the full
+        # check because copying them can follow a destination symlink.
+        in_root(root, str(relative.parent if item.is_symlink() else relative))
     command("cp", "-a", "--no-preserve=ownership", str(source) + "/.", root)
 
 
@@ -314,6 +336,19 @@ def assemble(root, profile, media, work, output, manifest):
         raise
 
 
+def configure_live_locale(root):
+    """Enable the live default without discarding glibc's locale catalog."""
+    path = in_root(root, "etc/locale.gen")
+    catalog = path.read_text()
+    catalog, count = re.subn(r"(?m)^[ \t]*#?[ \t]*en_US\.UTF-8[ \t]+UTF-8[ \t]*$",
+                             "en_US.UTF-8 UTF-8", catalog)
+    if not count:
+        fail("glibc locale catalog is missing en_US.UTF-8")
+    path.write_text(catalog)
+    command("chroot", root, "/usr/bin/locale-gen")
+    command("chroot", root, "/usr/bin/python3", "-I", "/usr/lib/devario/check-target-locales")
+
+
 def build(manifest, manifest_path):
     if os.geteuid() != 0:
         fail("image construction requires root in an isolated build environment")
@@ -353,6 +388,7 @@ def build(manifest, manifest_path):
     if signing:
         copy(signing["certificate"], in_root(root, "etc/devario/live-signing.pem"))
     with mounted_root(root):
+        configure_live_locale(root)
         command("chroot", root, "/usr/lib/devario/initramfs-update", "--mode", "live", "--kernel-id", manifest["kernelId"])
     write(media / "devario/pkglist.x86_64.txt", "".join(f"{k} {v}\n" for k, v in sorted(installed.items())))
     write(media / "devario/version", manifest["version"] + "\n")
