@@ -14,7 +14,7 @@ import signal
 import subprocess
 import sys
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 FIELDS = {"schemaVersion", "architecture", "profile", "work", "output", "epoch",
           "name", "version", "label", "publisher", "application", "shelly",
           "shellyConfig", "keyring", "kernelId", "permissions", "signing"}
@@ -196,6 +196,28 @@ def overlay(source, root):
         # check because copying them can follow a destination symlink.
         in_root(root, str(relative.parent if item.is_symlink() else relative))
     command("cp", "-a", "--no-preserve=ownership", str(source) + "/.", root)
+
+
+def discard_overlay_backups(root, profile):
+    """Drop package backup siblings of files the composed overlay owns.
+
+    The overlay pre-places configuration (os-release, passwd, shadow,
+    shelly.conf) before the transaction, so Shelly's backup rules write a
+    .pacnew for every such file a package also owns. The overlay copy is
+    authoritative for the live image and the installed target; keeping the
+    package sibling would ship a stale second configuration inside the ISO.
+    Paths the overlay does not own keep their normal backup rules.
+    """
+    for name in ("airootfs", "late-airootfs"):
+        source = profile / name
+        if not source.is_dir():
+            continue
+        for item in source.rglob("*"):
+            if item.is_symlink() or not item.is_file():
+                continue
+            backup = in_root(root, str(item.relative_to(source)) + ".pacnew")
+            if backup.is_file() and not backup.is_symlink():
+                backup.unlink()
 
 
 def isolated_config(source, root, keyring, destination):
@@ -381,6 +403,7 @@ def build(manifest, manifest_path):
     # created by package transactions. Other config uses package backup rules.
     copy(profile / "airootfs/etc/os-release", in_root(root, "etc/os-release"))
     overlay(profile / "late-airootfs", root)
+    discard_overlay_backups(root, profile)
     for name, mode in manifest["permissions"].items():
         in_root(root, name).chmod(int(mode, 8))
     identity(root, manifest)

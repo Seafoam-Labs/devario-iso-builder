@@ -210,6 +210,36 @@ class ContractTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 b.inventory("shelly", "config", ["bash"])
 
+    def test_overlay_backups_are_discarded_only_for_overlay_owned_paths(self):
+        profile = self.root / "profile"
+        (profile / "airootfs/etc").mkdir(parents=True)
+        (profile / "late-airootfs/etc").mkdir(parents=True)
+        (profile / "airootfs/etc/shelly.conf").write_text("live config\n")
+        (profile / "airootfs/etc/passwd").write_text("root:x:0:0:root:/root:/usr/bin/bash\n")
+        (profile / "late-airootfs/etc/motd").write_text("late overlay\n")
+        root = self.root / "target"
+        (root / "etc").mkdir(parents=True)
+        for name in ("shelly.conf", "passwd", "motd", "locale.gen"):
+            (root / "etc" / (name + ".pacnew")).write_text("package copy\n")
+        b.discard_overlay_backups(root, profile)
+        for name in ("shelly.conf", "passwd", "motd"):
+            self.assertFalse((root / "etc" / (name + ".pacnew")).exists())
+        # Paths the overlay does not own keep package backup rules.
+        self.assertTrue((root / "etc/locale.gen.pacnew").is_file())
+
+    def test_overlay_backup_removal_rejects_escaping_target_symlinks(self):
+        profile = self.root / "profile"
+        (profile / "airootfs/etc").mkdir(parents=True)
+        (profile / "airootfs/etc/motd").write_text("live\n")
+        root = self.root / "target"
+        (root / "etc").mkdir(parents=True)
+        outside = self.root / "outside.pacnew"
+        outside.write_text("host file\n")
+        (root / "etc/motd.pacnew").symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "escapes"):
+            b.discard_overlay_backups(root, profile)
+        self.assertTrue(outside.is_file())
+
     def test_boot_references(self):
         config = self.root / "boot/syslinux/devario.cfg"
         b.write(config, "INCLUDE missing.cfg\n")
